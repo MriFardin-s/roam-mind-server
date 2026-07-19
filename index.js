@@ -5,7 +5,6 @@ const app = express()
 const port = 9000
 require('dotenv').config()
 
-
 app.use(cors());
 app.use(express.json());
 
@@ -13,12 +12,8 @@ app.get('/', (req, res) => {
     res.send('Hello World!')
 })
 
-
-
-
 const uri = process.env.MONGO_DB_URI;
 
-// Create a MongoClient with a MongoClientOptions object to set the Stable API version
 const client = new MongoClient(uri, {
     serverApi: {
         version: ServerApiVersion.v1,
@@ -27,17 +22,50 @@ const client = new MongoClient(uri, {
     }
 });
 
-const database = client.db(process.env.AUTH_DB_NAME);
-
-const destinationsCollection = database.collection('destinations')
-
 async function run() {
     try {
+        await client.connect();
+        await client.db("admin").command({ ping: 1 });
+        console.log("Pinged your deployment. You successfully connected to MongoDB!");
+
+        const database = client.db(process.env.AUTH_DB_NAME);
+        const destinationsCollection = database.collection('destinations');
 
         app.get("/api/destinations", async (req, res) => {
             try {
+                const { search, category, region, sort, page } = req.query;
+
+
+                let query = {};
+
+                if (search) {
+                    query.title = { $regex: search, $options: "i" };
+                }
+                if (category) {
+                    query.category = category;
+                }
+                if (region) {
+                    query.region = region;
+                }
+
+
+                let sortOption = { createdAt: -1 };
+                if (sort === "rating-high") {
+                    sortOption = { rating: -1 };
+                } else if (sort === "rating-low") {
+                    sortOption = { rating: 1 };
+                } else if (sort === "oldest") {
+                    sortOption = { createdAt: 1 };
+                }
+
+                const itemsPerPage = 12;
+                const currentPage = parseInt(page) || 1;
+                const skip = (currentPage - 1) * itemsPerPage;
+                const totalItems = await destinationsCollection.countDocuments(query);
+                const totalPages = Math.ceil(totalItems / itemsPerPage);
+
                 const result = await destinationsCollection
-                    .find()
+                    .find(query)
                     .project({
                         title: 1,
                         image: 1,
@@ -49,12 +77,16 @@ async function run() {
                         user: 1,
                         createdAt: 1
                     })
-                    .sort({ createdAt: -1 })
+                    .sort(sortOption)
+                    .skip(skip)
+                    .limit(itemsPerPage)
                     .toArray();
 
                 res.status(200).send({
                     success: true,
-                    count: result ? result.length : 0,
+                    totalItems,
+                    totalPages,
+                    currentPage,
                     data: result || [],
                 });
             } catch (err) {
@@ -65,6 +97,9 @@ async function run() {
                 });
             }
         });
+
+
+
 
         app.get("/api/destinations/:id", async (req, res) => {
             try {
@@ -112,6 +147,52 @@ async function run() {
             }
         });
 
+
+        app.get("/api/manage-destinations", async (req, res) => {
+            // console.log(req.query)
+            try {
+                const { email, role } = req.query;
+
+                if (!email || !role) {
+                    return res.status(400).json({ message: "Missing query parameters" });
+                }
+
+                let query = {};
+
+                if (role !== "admin") {
+                    query = { "user.email": email };
+                }
+
+
+                const result = await destinationsCollection
+                    .find(query)
+                    .sort({ _id: -1 })
+                    .toArray();
+
+                res.status(200).json(result);
+            } catch (error) {
+                res.status(500).json({ message: error.message });
+            }
+        });
+
+
+        app.delete("/api/delete-destinations/:id", async (req, res) => {
+            try {
+                const { id } = req.params;
+                const query = { _id: new ObjectId(id) };
+
+                const result = await destinationsCollection.deleteOne(query);
+
+                if (result.deletedCount === 0) {
+                    return res.status(404).send({ success: false, message: "Item not found" });
+                }
+
+                res.status(200).send({ success: true, message: "Successfully deleted" });
+            } catch (err) {
+                res.status(500).send({ success: false, message: "Failed to delete" });
+            }
+        });
+
         app.post("/api/destinations", async (req, res) => {
             try {
                 const destinationData = req.body;
@@ -130,7 +211,8 @@ async function run() {
                     user: {
                         name: destinationData.user?.name,
                         email: destinationData.user?.email,
-                        id: destinationData.user?.id
+                        id: destinationData.user?.id,
+                        role: destinationData.user?.role
                     },
                     createdAt: new Date(),
                     updatedAt: new Date()
@@ -153,19 +235,12 @@ async function run() {
             }
         });
 
-
-        // Connect the client to the server	(optional starting in v4.7)
-        await client.connect();
-        // Send a ping to confirm a successful connection
-        await client.db("admin").command({ ping: 1 });
-        console.log("Pinged your deployment. You successfully connected to MongoDB!");
-    } finally {
-        // Ensures that the client will close when you finish/error
-        // await client.close();
+    } catch (error) {
+        console.error("MongoDB Connection Error:", error);
     }
 }
-run().catch(console.dir);
 
+run().catch(console.dir);
 
 app.listen(port, () => {
     console.log(`Example app listening on port ${port}`)
