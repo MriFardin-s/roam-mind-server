@@ -30,6 +30,7 @@ async function run() {
 
         const database = client.db(process.env.AUTH_DB_NAME);
         const destinationsCollection = database.collection('destinations');
+        const usersCollection = database.collection("user");
 
         app.get("/api/destinations", async (req, res) => {
             try {
@@ -175,6 +176,101 @@ async function run() {
             }
         });
 
+        app.get("/api/destinations-latest", async (req, res) => {
+            try {
+                const result = await destinationsCollection
+                    .find({})
+                    .project({
+                        title: 1,
+                        image: 1,
+                        category: 1,
+                        region: 1,
+                        location: 1,
+                        rating: 1,
+                        shortDescription: 1,
+                        user: 1,
+                        createdAt: 1
+                    })
+                    .sort({ createdAt: -1 })
+                    .limit(6)
+                    .toArray();
+
+                res.status(200).send({
+                    success: true,
+                    message: "Latest 6 destinations fetched successfully",
+                    data: result || []
+                });
+            } catch (err) {
+                console.error("Error fetching latest destinations:", err);
+                res.status(500).send({
+                    success: false,
+                    message: err.message || "Failed to fetch latest destinations",
+                });
+            }
+        });
+
+        app.get("/api/region-stats", async (req, res) => {
+            try {
+                const domesticCount = await destinationsCollection.countDocuments({
+                    region: "domestic",
+                    status: "pending"
+                });
+
+                const internationalCount = await destinationsCollection.countDocuments({
+                    region: "international",
+                    status: "pending"
+                });
+
+                res.status(200).send({
+                    success: true,
+                    message: "Region counts fetched successfully",
+                    data: {
+                        domestic: domesticCount,
+                        international: internationalCount
+                    }
+                });
+            } catch (err) {
+                console.error("Error fetching region stats:", err);
+                res.status(500).send({
+                    success: false,
+                    message: err.message || "Failed to fetch region stats",
+                });
+            }
+        });
+
+        app.get('/api/stats', async (req, res) => {
+            try {
+                const totalUsers = await usersCollection.countDocuments({});
+                const totalDestinations = await destinationsCollection.countDocuments({});
+
+                const oneYearAgo = new Date();
+                oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
+
+                const lastYearUsers = await usersCollection.countDocuments({
+                    createdAt: { $gte: oneYearAgo }
+                });
+
+                const lastYearDestinations = await destinationsCollection.countDocuments({
+                    createdAt: { $gte: oneYearAgo }
+                });
+
+                res.status(200).json({
+                    success: true,
+                    data: {
+                        totalUsers,
+                        totalDestinations,
+                        lastYearUsers,
+                        lastYearDestinations
+                    }
+                });
+            } catch (error) {
+                res.status(500).json({
+                    success: false,
+                    message: "Failed to fetch stats"
+                });
+            }
+        });
+
 
         app.delete("/api/delete-destinations/:id", async (req, res) => {
             try {
@@ -234,6 +330,8 @@ async function run() {
                 });
             }
         });
+
+
 
     } catch (error) {
         console.error("MongoDB Connection Error:", error);
