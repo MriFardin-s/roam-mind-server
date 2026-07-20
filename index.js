@@ -1,6 +1,8 @@
 const express = require('express');
 const cors = require('cors');
+
 const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb');
+const GoogleGenAI = require("@google/genai").GoogleGenAI;
 const app = express()
 const port = 9000
 require('dotenv').config()
@@ -11,6 +13,9 @@ app.use(express.json());
 app.get('/', (req, res) => {
     res.send('Hello World!')
 })
+const ai = new GoogleGenAI({
+    apiKey: process.env.GEMINI_API_KEY,
+});
 
 const uri = process.env.MONGO_DB_URI;
 
@@ -22,15 +27,47 @@ const client = new MongoClient(uri, {
     }
 });
 
-async function run() {
-    try {
-        await client.connect();
-        await client.db("admin").command({ ping: 1 });
-        console.log("Pinged your deployment. You successfully connected to MongoDB!");
+client.connect(() => {
+
+  console.log('connecting to mongo db')
+
+}).catch(console.dir)
 
         const database = client.db(process.env.AUTH_DB_NAME);
         const destinationsCollection = database.collection('destinations');
         const usersCollection = database.collection("user");
+        const sessionCollection = database.collection('session');
+
+        const verifyToken = async (req, res, next) => {
+            const authHeader = req.headers?.authorization;
+            if (!authHeader) {
+                return res.status(401).send({ message: 'unauthorized access' });
+            }
+
+            const token = authHeader.split(' ')[1];
+            if (!token) {
+                return res.status(401).send({ message: 'unauthorized access' });
+            }
+
+            const query = { token: token };
+            const session = await sessionCollection.findOne(query);
+
+            if (!session) {
+                return res.status(401).send({ message: 'unauthorized access' });
+            }
+
+            const userId = session.userId;
+            const userQuery = { _id: typeof userId === 'string' ? new ObjectId(userId) : userId };
+
+            const user = await usersCollection.findOne(userQuery);
+            if (!user) {
+                return res.status(401).send({ message: 'unauthorized access' });
+            }
+
+            req.user = user;
+            next();
+        };
+
 
         app.get("/api/destinations", async (req, res) => {
             try {
@@ -149,7 +186,7 @@ async function run() {
         });
 
 
-        app.get("/api/manage-destinations", async (req, res) => {
+        app.get("/api/manage-destinations", verifyToken , async (req, res) => {
             // console.log(req.query)
             try {
                 const { email, role } = req.query;
@@ -272,7 +309,7 @@ async function run() {
         });
 
 
-        app.delete("/api/delete-destinations/:id", async (req, res) => {
+        app.delete("/api/delete-destinations/:id", verifyToken, async (req, res) => {
             try {
                 const { id } = req.params;
                 const query = { _id: new ObjectId(id) };
@@ -289,7 +326,7 @@ async function run() {
             }
         });
 
-        app.post("/api/destinations", async (req, res) => {
+        app.post("/api/destinations", verifyToken, async (req, res) => {
             try {
                 const destinationData = req.body;
                 const rating = Number(destinationData.rating);
@@ -332,14 +369,173 @@ async function run() {
         });
 
 
+        app.post("/api/ai/recommend",verifyToken, async (req, res) => {
+            try {
+                const { currentCategory, preferredRegion } = req.body;
 
-    } catch (error) {
-        console.error("MongoDB Connection Error:", error);
-    }
+                if (!process.env.GEMINI_API_KEY) {
+                    return res.status(500).json({
+                        success: false,
+                        message: "Gemini API key is missing"
+                    });
+                }
+
+                const prompt = `
+      You are the core intelligence engine of Roam Mind Catalogs.
+      Analyze the user's travel aesthetic: "${currentCategory}" and region preference: "${preferredRegion}".
+
+      Based on this, output a JSON object containing database search parameters to fetch matched travel catalogs.
+      Strictly respond with JSON in this format:
+      {
+          "searchCriteria": {
+              "category": "${currentCategory.toLowerCase()}",
+              "region": "${preferredRegion.toLowerCase()}"
+          },
+          "aiReasoning": "Brief explanation of why this specific ecosystem matches their profile."
+      }
+    `;
+                const aiResponse = await ai.models.generateContent({
+                    model: "gemini-3.5-flash",
+                    contents: prompt,
+                    config: {
+                        responseMimeType: "application/json"
+                    }
+                });
+
+                const responseText = aiResponse.text;
+
+                const match = responseText.match(/\{[\s\S]*?\}/);
+
+                if (!match) {
+                    throw new Error("No valid JSON found");
+                }
+
+                const parsedConfig = JSON.parse(match[0]);
+
+                const matchedDestinations = await destinationsCollection.find({
+                    category: parsedConfig.searchCriteria.category.toLowerCase(),
+                    region: parsedConfig.searchCriteria.region.toLowerCase()
+                }).limit(3).toArray();
+
+                res.status(200).json({
+                    success: true,
+                    reasoning: parsedConfig.aiReasoning,
+                    data: matchedDestinations
+                });
+
+            } catch (error) {
+                console.error("Gemini/DB Error:", error);
+
+                if (error.status === 429) {
+                    return res.status(429).json({
+                        success: false,
+                        message: "AI recommendations are temporarily unavailable because the daily AI quota has been reached. Please try again tomorrow."
+                    });
+                }
+
+                res.status(500).json({
+                    success: false,
+                    message: "Something went wrong."
+                });
+            }
+        });
+
+        app.post("/api/ai/chat", verifyToken, async (req, res) => {
+            try {
+                const { message, history = [] } = req.body;
+
+                if (!message) {
+                    return res.status(400).json({
+                        success: false,
+                        message: "Message is required."
+                    });
+                }
+
+                const prompt = `
+You are Roam Mind AI.
+
+You are a travel assistant inside the Roam Mind application.
+
+You can:
+- Answer travel questions.
+- Help users navigate the website.
+- Recommend destinations.
+- Remember previous conversation.
+
+Previous Conversation:
+
+${history.map(item => `${item.role}: ${item.text}`).join("\n")}
+
+User:
+${message}
+
+Reply naturally.
+
+At the end, suggest exactly 3 follow-up questions.
+
+Respond ONLY in JSON.
+
+{
+  "reply":"...",
+  "suggestions":[
+      "...",
+      "...",
+      "..."
+  ]
 }
+`;
 
-run().catch(console.dir);
+                const aiResponse = await ai.models.generateContent({
+                    model: "gemini-3.5-flash",
+                    contents: prompt,
+                    config: {
+                        responseMimeType: "application/json"
+                    }
+                });
+
+                const responseText = aiResponse.text;
+
+                const match = responseText.match(/\{[\s\S]*\}/);
+
+                if (!match) {
+                    throw new Error("Invalid JSON");
+                }
+
+                const result = JSON.parse(match[0]);
+
+                res.json({
+                    success: true,
+                    reply: result.reply,
+                    suggestions: result.suggestions
+                });
+
+            } catch (error) {
+
+                console.error(error);
+
+                if (error.status === 429) {
+                    return res.status(429).json({
+                        success: false,
+                        message: "AI chat is temporarily unavailable due to the daily usage limit. Please try again tomorrow."
+                    });
+                }
+
+                res.status(500).json({
+                    success: false,
+                    message: "Something went wrong."
+                });
+
+            }
+        });
+
+
+
+
+
+// run().catch(console.dir);
 
 app.listen(port, () => {
     console.log(`Example app listening on port ${port}`)
 })
+
+module.exports = app;
